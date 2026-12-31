@@ -1490,7 +1490,9 @@ let referralFetchedFor = ""
         assertNotHalted(account)
 
         const key = `${provider?.id || PROVIDER}\n${account}`
-        const outcome = await checkinLock.run(key, async () => {
+        let outcome
+        try {
+        outcome = await checkinLock.run(key, async () => {
           let installation = readInstallation(account)
           if (!isInstallationReady(installation)) {
             try {
@@ -1547,6 +1549,23 @@ let referralFetchedFor = ""
             message: result.message || `签到失败${result.code ? `（${result.code}）` : ""}`,
           }
         })
+
+        } catch (error) {
+          if (error?.signIn === "expired" || isAuthFailure(error) || /refresh_token 被服务端拒绝|登录已失效/.test(String(error?.message || ""))) {
+            const bj = new Date(Date.now() + 8 * 3600_000)
+            bj.setUTCHours(16, 20, 0, 0)
+            if (bj.getTime() <= Date.now()) bj.setUTCDate(bj.getUTCDate() + 1)
+            outcome = { outcome: "inactive", signIn: "expired", message: "登录态已失效（refresh_token 被上游拒绝），请在账号页重新登录后再签到", until: bj.getTime() }
+          } else {
+            const msg = String(error?.message || error).slice(0, 200)
+            if (/滑块|验证|captcha|aliyun_waf/i.test(msg)) {
+              const bj2 = new Date(Date.now() + 8 * 3600_000); bj2.setUTCHours(16, 20, 0, 0)
+              outcome = { outcome: "captcha", message: ("签到需安全验证：" + msg).slice(0, 240), until: bj2.getTime() }
+            } else {
+              outcome = { outcome: "failed", until: Date.now() + 2 * 3600_000, message: ("签到异常（已退避 2 小时）：" + msg).slice(0, 240) }
+            }
+          }
+        }
 
         void 0 // auto invite harvest disabled
         return outcome
