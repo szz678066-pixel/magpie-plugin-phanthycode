@@ -1017,6 +1017,9 @@ let referralFetchedFor = ""
               })
             }
 
+            const __phScopeSess = String(bearer || "").slice(-32)
+            const __phRawSess = [incoming.get("x-magpie-session"), incoming.get("x-phanthy-session"), incoming.get("x-phanthycode-session")].map((v) => String(v || "").trim()).find((v) => v && !/^magpie-[0-9a-f]{24}$/.test(v)) || randomRequestId()
+            const __phSessionResolved = sessionUuidOf(__phScopeSess, __phRawSess)
             const persona = resolvePersona()
             let headers
             if (persona === PERSONA_B) {
@@ -1025,7 +1028,7 @@ let referralFetchedFor = ""
               headers = {
                 authorization: `Bearer ${bearer}`,
                 ...codeoInferenceHeaders({
-                  sessionId: sessionUuidOf(String(bearer || "").slice(-32), incoming.get("x-magpie-session") || incoming.get("x-phanthycode-session") || "default"),
+                  sessionId: __phSessionResolved,
                   requestId: randomRequestId(),
                   project: process.env.PHANTHY_CODEX_PROJECT || "",
                 }),
@@ -1075,9 +1078,7 @@ let referralFetchedFor = ""
             // 官方桥的行为：入站有 x-phanthy-session 时把它改写成 x-claude-code-session-id，
             // 删掉 expert-id / skill-names（那两项目前只有 onboarding 证据模式才发），**保留** x-phanthy-session 转发。
             // local patch: 会话级隔离——不同客户端会话、不同账号绝不共用进程级 SESSION_ID（防跨会话串台）
-            const phScope = String(headers["authorization"] || bearer || "").slice(-32)
-            const phHostSession = incoming.get("x-magpie-session") || incoming.get("x-phanthycode-session") || ""
-            const phSessionId = sessionUuidOf(phScope, phHostSession || "default")
+            const phSessionId = __phSessionResolved
             if (persona === PERSONA_B) {
               headers["x-phanthy-session"] = phSessionId
               headers["x-phanthy-request"] = randomRequestId()
@@ -1642,8 +1643,9 @@ let referralFetchedFor = ""
     "chat.headers": async (input, output) => {
       const id = input?.model?.providerID ?? input?.provider?.info?.id
       if (id !== PROVIDER) return
-      // 官方 `Y1()` 每会话 UUID；宿主 sessionID 未必是 UUID，不截断透传。
-      output.headers[`x-${PROVIDER}-session`] = SESSION_ID
+      const sidRaw = String(input?.sessionID || "").trim()
+      const sid = sidRaw && !/^magpie-[0-9a-f]{24}$/.test(sidRaw) ? sessionUuidOf("client", sidRaw) : randomRequestId()
+      output.headers[`x-${PROVIDER}-session`] = sid
     },
   }
 
