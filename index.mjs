@@ -36,6 +36,7 @@ import { accountScopeOf, fingerprint, metadataWithIdentity, uidOf } from "./src/
 import {
   adoptInstallationByScope,
   ensureInstallation,
+  findInstallationByScope,
   readInstallation,
   saveInstallation,
 } from "./src/device-key.mjs"
@@ -1482,28 +1483,48 @@ let referralFetchedFor = ""
       },
 
       async checkin(getAuth, provider) {
-        const auth = await getAuth()
-        if (!auth) return { outcome: "failed", message: "未登录" }
+        // Next Beijing 00:20 (16:20 UTC prev day), strictly > 30m so heldUntil / ValidUntil both hold.
+        const nextDayRetryMs = () => {
+          const bj = new Date(Date.now() + 8 * 3600_000)
+          bj.setUTCHours(16, 20, 0, 0)
+          if (bj.getTime() <= Date.now()) bj.setUTCDate(bj.getUTCDate() + 1)
+          return bj.getTime()
+        }
+        const auth = await getAuth().catch(() => null)
+        if (!auth) return { outcome: "inactive", signIn: "expired", until: nextDayRetryMs(), message: "未登录，请重新登录后再签到" }
 
         const account = uidOf(auth)
-        if (!account) return { outcome: "failed", message: "凭据缺少账号指纹，请重新登录后再签到" }
-        assertNotHalted(account)
+        if (!account) return { outcome: "failed", signIn: "kept", until: Date.now() + 2 * 3600_000, message: "凭据缺少账号指纹，请重新登录后再签到" }
+        try {
+          assertNotHalted(account)
+        } catch (haltErr) {
+          return { outcome: "failed", signIn: "kept", until: Date.now() + 6 * 3600_000, message: `账号处于保护熔断期：${String(haltErr?.message || haltErr).slice(0, 160)}` }
+        }
 
         const key = `${provider?.id || PROVIDER}\n${account}`
         let outcome
         try {
         outcome = await checkinLock.run(key, async () => {
+          // 优先读本 uid 下的设备；RT 轮换导致 uid 变化时，先按稳定 accountScope 在内存里复用同一台设备，
+          // 绝不每次重铸新 installationId（避免 desktop_installation_conflict 与多设备风控关联）。
           let installation = readInstallation(account)
+          const scope = accountScopeOf(auth, installation)
+          if (!installation?.privateKey && scope) {
+            const existing = findInstallationByScope(scope)
+            if (existing?.privateKey) installation = existing
+          }
           if (!isInstallationReady(installation)) {
             try {
               installation = await ensureInstallationReady({ account, auth, fetchImpl })
             } catch (error) {
               if (isAuthFailure(error)) throw asSignInExpired(SIGN_IN_EXPIRED_MESSAGE)
-              return { outcome: "failed", message: checkinFailureMessage(error) }
+              const status = Number(error?.status ?? 0)
+              const until = status === 429 || status >= 500 ? Date.now() + 2 * 3600_000 : nextDayRetryMs()
+              return { outcome: "failed", signIn: "kept", until, message: checkinFailureMessage(error) }
             }
           }
           if (!installation?.installationId || !installation?.privateKey) {
-            return { outcome: "failed", message: "签到失败：本机设备身份不完整（未发送任何领取请求）" }
+            return { outcome: "failed", signIn: "kept", until: nextDayRetryMs(), message: "签到失败：本机设备身份不完整（未发送任何领取请求）" }
           }
 
           const identity = {
@@ -1536,14 +1557,17 @@ let referralFetchedFor = ""
               outcome: result.outcome,
               ...(Number.isFinite(credit) && credit > 0 ? { credit } : {}),
               ...(Number.isFinite(streak) && streak > 1 ? { streak } : {}),
+              until: nextDayRetryMs(),
               message: result.outcome === "claimed" ? result.message || "今日签到完成" : "今日已签到",
             }
           }
           if (result.outcome === "inactive") {
-            return { outcome: "failed", message: "设备身份不可用，未发送领取请求" }
+            return { outcome: "failed", signIn: "kept", until: nextDayRetryMs(), message: "设备身份不可用，未发送领取请求" }
           }
           return {
             outcome: "failed",
+            signIn: "kept",
+            until: nextDayRetryMs(),
             // 透传 claim 给出的可读原因（如资格门 reward_rejected / risk_review），
             // 只有 claim 未给 message 时才回落到「签到失败（code）」，避免把具体原因吞掉。
             message: result.message || `签到失败${result.code ? `（${result.code}）` : ""}`,
@@ -1552,17 +1576,23 @@ let referralFetchedFor = ""
 
         } catch (error) {
           if (error?.signIn === "expired" || isAuthFailure(error) || /refresh_token 被服务端拒绝|登录已失效/.test(String(error?.message || ""))) {
-            const bj = new Date(Date.now() + 8 * 3600_000)
-            bj.setUTCHours(16, 20, 0, 0)
-            if (bj.getTime() <= Date.now()) bj.setUTCDate(bj.getUTCDate() + 1)
-            outcome = { outcome: "inactive", signIn: "expired", message: "登录态已失效（refresh_token 被上游拒绝），请在账号页重新登录后再签到", until: bj.getTime() }
+            // Go checkin.go + host.js checkinOf: `inactive` settles for the day (waits ValidUntil
+            // rather than 30m failed retries and pre-noon provisional rechecks), and returning
+            // signIn:"expired" in the RESULT makes host.js:4516 emit {event:"signIn", said:"expired"}
+            // AFTER the hook returns — notePluginLapse marks Lapsed=401 on the account card so it
+            // clearly shows "需要重新登录". `outcome:"failed" + signIn:"expired"` would also mark Lapsed,
+            // but failed's 30m retry loop would keep asking an expired RT. So inactive is the stable choice.
+            outcome = { outcome: "inactive", signIn: "expired", message: "登录态已失效（refresh_token 被上游拒绝），请在账号页重新登录后再签到", until: nextDayRetryMs() }
           } else {
+            const status = Number(error?.status ?? 0)
             const msg = String(error?.message || error).slice(0, 200)
-            if (/滑块|验证|captcha|aliyun_waf/i.test(msg)) {
-              const bj2 = new Date(Date.now() + 8 * 3600_000); bj2.setUTCHours(16, 20, 0, 0)
-              outcome = { outcome: "captcha", message: ("签到需安全验证：" + msg).slice(0, 240), until: bj2.getTime() }
+            if (/滑块|人机验证|captcha|aliyun_waf/i.test(msg)) {
+              const bj2 = nextDayRetryMs()
+              outcome = { outcome: "captcha", signIn: "kept", message: ("签到需安全验证：" + msg).slice(0, 240), until: bj2 }
+            } else if (status === 429 || /429|限流|频繁|rate.?limit/i.test(msg)) {
+              outcome = { outcome: "failed", signIn: "kept", until: Date.now() + 2 * 3600_000, message: ("签到被限流（已退避 2 小时）：" + msg).slice(0, 240) }
             } else {
-              outcome = { outcome: "failed", until: Date.now() + 2 * 3600_000, message: ("签到异常（已退避 2 小时）：" + msg).slice(0, 240) }
+              outcome = { outcome: "failed", signIn: "kept", until: Date.now() + 2 * 3600_000, message: ("签到异常（已退避 2 小时）：" + msg).slice(0, 240) }
             }
           }
         }
