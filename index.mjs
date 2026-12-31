@@ -16,6 +16,7 @@
 //   ② authorize() 必须立刻返回 —— 等用户在 callback() 里等，不要在这里 await。
 //   ③ refresh 的返回值是**合并**进旧记录的 —— 没给旧字段就等于把它们清空。
 
+import { createHash as __phCreateHash } from "node:crypto"
 import { ApiError, asSignInExpired, isAuthFailure } from "./src/api.mjs"
 import { assertNotHalted, isTerminalBan, markHalt } from "./src/account-halt.mjs"
 import { catalogEntries } from "./src/catalog.mjs"
@@ -125,6 +126,11 @@ const ANTHROPIC_VERSION = "2023-06-01"
  * 宿主自己带了 session 头时以宿主的为准，这里只补缺。
  */
 const SESSION_ID = randomRequestId()
+function sessionUuidOf(scope, raw) {
+  const hex = __phCreateHash("sha256").update(`phanthy-sess-v1\0${scope}\0${String(raw || "default")}`).digest("hex")
+  const v = ((parseInt(hex[16], 16) & 0x3) | 0x8).toString(16)
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-${v}${hex.slice(17, 20)}-${hex.slice(20, 32)}`
+}
 
 /** 官方 SDK 在 stream helper 下补 `X-Stainless-Helper-Method: stream` */
 function isStreamingBody(body) {
@@ -1019,7 +1025,7 @@ let referralFetchedFor = ""
               headers = {
                 authorization: `Bearer ${bearer}`,
                 ...codeoInferenceHeaders({
-                  sessionId: SESSION_ID,
+                  sessionId: sessionUuidOf(String(bearer || "").slice(-32), incoming.get("x-magpie-session") || incoming.get("x-phanthycode-session") || "default"),
                   requestId: randomRequestId(),
                   project: process.env.PHANTHY_CODEX_PROJECT || "",
                 }),
@@ -1068,19 +1074,16 @@ let referralFetchedFor = ""
 
             // 官方桥的行为：入站有 x-phanthy-session 时把它改写成 x-claude-code-session-id，
             // 删掉 expert-id / skill-names（那两项目前只有 onboarding 证据模式才发），**保留** x-phanthy-session 转发。
-            const phanthySession =
-              incoming.get("x-phanthy-session") || incoming.get("x-phanthycode-session")
+            // local patch: 会话级隔离——不同客户端会话、不同账号绝不共用进程级 SESSION_ID（防跨会话串台）
+            const phScope = String(headers["authorization"] || bearer || "").slice(-32)
+            const phHostSession = incoming.get("x-magpie-session") || incoming.get("x-phanthycode-session") || ""
+            const phSessionId = sessionUuidOf(phScope, phHostSession || "default")
             if (persona === PERSONA_B) {
-              headers["x-phanthy-session"] = SESSION_ID
+              headers["x-phanthy-session"] = phSessionId
               headers["x-phanthy-request"] = randomRequestId()
             } else {
-              // 官方 `Y1()` 每会话 UUID；只认进程内稳定 UUID，不把宿主非 UUID 的 sessionID 截断透传。
-              headers["x-claude-code-session-id"] = SESSION_ID
-              if (phanthySession && /^[0-9a-f-]{36}$/i.test(phanthySession)) {
-                headers["x-phanthy-session"] = phanthySession
-              } else {
-                headers["x-phanthy-session"] = SESSION_ID
-              }
+              headers["x-claude-code-session-id"] = phSessionId
+              headers["x-phanthy-session"] = phSessionId
               delete headers["x-phanthy-expert-id"]
               delete headers["x-phanthy-skill-names"]
             }
