@@ -2,13 +2,13 @@ import { BASE, SDK } from "./context.mjs"
 import { contextOf as lookupContext } from "./model-context.mjs"
 
 export function defaultEntry(id, name, vision, opts = {}) {
-  const { rate = 0, free = false, context } = opts
+  const { rate = 0, free = false, context, output = 128000 } = opts
   return {
     id,
     name,
     api: { id, url: BASE, npm: SDK },
     status: "active",
-    ...(typeof context === "number" ? { limit: { context } } : {}),
+    ...(typeof context === "number" ? { limit: { context, output } } : { limit: { output } }),
     capabilities: {
       temperature: true,
       reasoning: true,

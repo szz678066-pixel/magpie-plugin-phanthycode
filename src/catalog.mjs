@@ -79,6 +79,7 @@ export function parseCatalog(body) {
       name: trimmed(raw?.label) || trimmed(raw?.alias) || id,
       description: trimmed(raw?.description),
       context: contextWindowOf(raw),
+      output: Number(raw?.limits?.max_output_tokens) > 0 ? Number(raw.limits.max_output_tokens) : 128000,
       tier: trimmed(raw?.tier),
       recommended: raw?.recommended === true,
       pricing: {
@@ -115,6 +116,7 @@ export function catalogEntries(catalog, { entry = defaultEntry, usable = isUsabl
     }
     const options = {}
     if (model.context !== undefined) options.context = model.context
+    options.output = model.output ?? 128000
     const built = entry(model.id, model.name, false, options)
     const rate = rateOf({ pricing: { inputCreditsPerMillion: inputCredits } })
     models[model.id] = {
